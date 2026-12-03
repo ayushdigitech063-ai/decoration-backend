@@ -1,6 +1,6 @@
 ﻿const express = require('express');
 const mongoose = require('mongoose');
-const { protect, superAdminOnly } = require('../middleware/authMiddleware');
+const { protect, superAdminOnly, adminOrSuperAdmin } = require('../middleware/authMiddleware');
 const Product = require('../models/Product');
 const Category = require('../models/Category');
 const City = require('../models/City');
@@ -23,17 +23,29 @@ function slugify(text) {
 // -------------------------------------------------------------
 router.get('/resolve-city', async (req, res) => {
   try {
-    const { productGroupId, slug, targetCity } = req.query;
+    const { productGroupId, slug, id, targetCity } = req.query;
     if (!targetCity) {
       return res.status(400).json({ message: 'targetCity parameter is required' });
     }
 
-    const cityRegex = new RegExp(`^${targetCity.trim()}$`, 'i');
+    const cityRegex = new RegExp(`^${String(targetCity).trim()}$`, 'i');
     let matchedProduct = null;
+    let resolvedGroupId = productGroupId ? String(productGroupId).trim() : '';
+    let resolvedSlug = slug ? String(slug).trim() : '';
 
-    if (productGroupId) {
+    // If caller passed a Mongo ObjectId as id or slug, look up source product first to get its groupId/slug
+    const candidateId = id || (resolvedSlug && mongoose.Types.ObjectId.isValid(resolvedSlug) ? resolvedSlug : null);
+    if (candidateId && mongoose.Types.ObjectId.isValid(candidateId)) {
+      const source = await Product.findById(candidateId).lean();
+      if (source) {
+        if (!resolvedGroupId && source.productGroupId) resolvedGroupId = source.productGroupId;
+        if (source.slug) resolvedSlug = source.slug;
+      }
+    }
+
+    if (resolvedGroupId) {
       matchedProduct = await Product.findOne({
-        productGroupId: String(productGroupId).trim(),
+        productGroupId: resolvedGroupId,
         city: cityRegex,
         availability: true
       })
@@ -41,8 +53,8 @@ router.get('/resolve-city', async (req, res) => {
       .populate('subcategory', 'name slug image parentCategory');
     }
 
-    if (!matchedProduct && slug) {
-      const cleanSlug = slugify(slug);
+    if (!matchedProduct && resolvedSlug) {
+      const cleanSlug = slugify(resolvedSlug);
       matchedProduct = await Product.findOne({
         slug: cleanSlug,
         city: cityRegex,
@@ -72,7 +84,7 @@ router.get('/resolve-city', async (req, res) => {
 // POST /api/products/:id/duplicate-cities
 // Clones an existing product into one or multiple target cities
 // -------------------------------------------------------------
-router.post('/:id/duplicate-cities', protect, superAdminOnly, async (req, res) => {
+router.post('/:id/duplicate-cities', protect, adminOrSuperAdmin, async (req, res) => {
   try {
     const { targetCities, customPrices } = req.body;
     if (!Array.isArray(targetCities) || targetCities.length === 0) {
@@ -85,10 +97,23 @@ router.post('/:id/duplicate-cities', protect, superAdminOnly, async (req, res) =
     }
 
     const groupId = sourceProduct.productGroupId || `grp_${sourceProduct.slug || String(sourceProduct._id)}`;
-    
-    // Ensure source product has the productGroupId assigned
+    const sourceCity = sourceProduct.city || 'Delhi';
+
+    // Ensure source product has the productGroupId and clean city array assigned
+    let sourceDirty = false;
     if (!sourceProduct.productGroupId) {
       sourceProduct.productGroupId = groupId;
+      sourceDirty = true;
+    }
+    if (!sourceProduct.city) {
+      sourceProduct.city = sourceCity;
+      sourceDirty = true;
+    }
+    if (!Array.isArray(sourceProduct.availableCities) || sourceProduct.availableCities.length !== 1 || sourceProduct.availableCities[0] !== sourceCity) {
+      sourceProduct.availableCities = [sourceCity];
+      sourceDirty = true;
+    }
+    if (sourceDirty) {
       await sourceProduct.save();
     }
 
@@ -101,8 +126,10 @@ router.post('/:id/duplicate-cities', protect, superAdminOnly, async (req, res) =
 
       // Duplicate prevention: check if this product already exists in this city
       const existing = await Product.findOne({
-        slug: sourceProduct.slug,
-        city: new RegExp(`^${city}$`, 'i')
+        $or: [
+          { slug: sourceProduct.slug, city: new RegExp(`^${city}$`, 'i') },
+          { productGroupId: groupId, city: new RegExp(`^${city}$`, 'i') }
+        ]
       });
 
       if (existing) {
@@ -119,14 +146,18 @@ router.post('/:id/duplicate-cities', protect, superAdminOnly, async (req, res) =
         }
       }
 
+      const sourceObj = sourceProduct.toObject();
+      delete sourceObj._id;
+      delete sourceObj.createdAt;
+      delete sourceObj.updatedAt;
+
       const cloneDoc = new Product({
-        ...sourceProduct.toObject(),
+        ...sourceObj,
         _id: new mongoose.Types.ObjectId(),
         city: city,
+        availableCities: [city],
         price: finalPrice,
-        productGroupId: groupId,
-        createdAt: new Date(),
-        updatedAt: new Date()
+        productGroupId: groupId
       });
 
       const saved = await cloneDoc.save();
@@ -390,6 +421,7 @@ router.post('/', protect, superAdminOnly, async (req, res) => {
       slug,
       city,
       createForAllCities,
+      availableCities,
       description,
       fullDescription,
       price,
@@ -398,9 +430,11 @@ router.post('/', protect, superAdminOnly, async (req, res) => {
       images,
       category,
       subcategory,
+      subSubcategory,
       sku,
       stock,
       availability,
+      showUnitPrice,
       included,
       notIncluded,
       cancellationPolicy,
@@ -451,95 +485,75 @@ router.post('/', protect, superAdminOnly, async (req, res) => {
     // Assign unified productGroupId
     const productGroupId = `grp_${baseSlug}_${Date.now().toString().slice(-4)}`;
 
-    // Check if creating for All Cities
-    if (createForAllCities === true || (Array.isArray(req.body.availableCities) && req.body.availableCities.includes('All'))) {
+    // Determine target cities: All Cities, multi-selected cities, or single city
+    const cleanSelectedCities = Array.isArray(availableCities)
+      ? availableCities.map((c) => String(c).trim()).filter((c) => c && c.toLowerCase() !== 'all' && c.toLowerCase() !== 'all cities')
+      : [];
+
+    const wantsAllCities =
+      createForAllCities === true ||
+      String(city || '').trim().toLowerCase() === 'all' ||
+      String(city || '').trim().toLowerCase() === 'all cities' ||
+      (Array.isArray(availableCities) && availableCities.some((c) => String(c).trim().toLowerCase() === 'all' || String(c).trim().toLowerCase() === 'all cities'));
+
+    let citiesToCreate = [];
+    if (wantsAllCities) {
       const activeCities = await City.find({ isActive: true });
-      const cityList = activeCities.length > 0
-        ? activeCities.map(c => c.name.trim())
+      citiesToCreate = activeCities.length > 0
+        ? activeCities.map((c) => c.name.trim()).filter(Boolean)
         : ['Delhi', 'Mumbai', 'Bangalore', 'Hyderabad', 'Chennai', 'Ahmedabad', 'Jaipur', 'Pune'];
-
-      const createdDocs = [];
-      for (const cityName of cityList) {
-        // Ensure no duplicate (slug, city)
-        const exists = await Product.findOne({ slug: baseSlug, city: cityName });
-        const finalSlug = exists ? `${baseSlug}-${Date.now().toString().slice(-3)}` : baseSlug;
-
-        const prodDoc = new Product({
-          name: name.trim(),
-          slug: finalSlug,
-          city: cityName,
-          productGroupId: productGroupId,
-          description: description || '',
-          fullDescription: fullDescription || description || '',
-          price: Number(price) || 0,
-          originalPrice: originalPrice ? Number(originalPrice) : undefined,
-          image,
-          images: Array.isArray(images) ? images : [],
-          category: categoryDoc._id,
-          subcategory: validSubcatId,
-          sku: sku || '',
-          stock: stock !== undefined ? Number(stock) : 100,
-          availability: availability !== undefined ? Boolean(availability) : true,
-          included: Array.isArray(included) ? included : (included ? [included] : []),
-          notIncluded: Array.isArray(notIncluded) ? notIncluded : (notIncluded ? [notIncluded] : []),
-          cancellationPolicy: cancellationPolicy || '',
-          rating: rating !== undefined ? Number(rating) : 4.8,
-          reviewCount: reviewCount !== undefined ? Number(reviewCount) : 50,
-          badge: badge || 'Verified Quality Product',
-          faqs: Array.isArray(faqs) ? faqs : [],
-          theme: theme || '',
-          gradientBg: gradientBg || '',
-          isSpecialCard: Boolean(isSpecialCard),
-          serviceablePincodes: Array.isArray(serviceablePincodes) ? serviceablePincodes : []
-        });
-
-        const saved = await prodDoc.save();
-        createdDocs.push(saved);
-      }
-
-      return res.status(201).json(createdDocs[0]);
+    } else if (cleanSelectedCities.length > 0) {
+      citiesToCreate = cleanSelectedCities;
+    } else {
+      citiesToCreate = [city ? String(city).trim() : 'Delhi'];
     }
 
-    // Single City Creation
-    const targetCity = city ? String(city).trim() : 'Delhi';
-    const existing = await Product.findOne({ slug: baseSlug, city: targetCity });
-    const finalSlug = existing ? `${baseSlug}-${Date.now().toString().slice(-4)}` : baseSlug;
+    const createdDocs = [];
+    for (const cityName of citiesToCreate) {
+      const exists = await Product.findOne({ slug: baseSlug, city: new RegExp(`^${cityName}$`, 'i') });
+      const finalSlug = exists ? `${baseSlug}-${Date.now().toString().slice(-4)}` : baseSlug;
 
-    const newProduct = new Product({
-      name: name.trim(),
-      slug: finalSlug,
-      city: targetCity,
-      productGroupId: productGroupId,
-      description: description || '',
-      fullDescription: fullDescription || description || '',
-      price: Number(price) || 0,
-      originalPrice: originalPrice ? Number(originalPrice) : undefined,
-      image,
-      images: Array.isArray(images) ? images : [],
-      category: categoryDoc._id,
-      subcategory: validSubcatId,
-      sku: sku || '',
-      stock: stock !== undefined ? Number(stock) : 100,
-      availability: availability !== undefined ? Boolean(availability) : true,
-      included: Array.isArray(included) ? included : (included ? [included] : []),
-      notIncluded: Array.isArray(notIncluded) ? notIncluded : (notIncluded ? [notIncluded] : []),
-      cancellationPolicy: cancellationPolicy || '',
-      rating: rating !== undefined ? Number(rating) : 4.8,
-      reviewCount: reviewCount !== undefined ? Number(reviewCount) : 50,
-      badge: badge || 'Verified Quality Product',
-      faqs: Array.isArray(faqs) ? faqs : [],
-      theme: theme || '',
-      gradientBg: gradientBg || '',
-      isSpecialCard: Boolean(isSpecialCard),
-      serviceablePincodes: Array.isArray(serviceablePincodes) ? serviceablePincodes : []
-    });
+      const prodDoc = new Product({
+        name: name.trim(),
+        slug: finalSlug,
+        city: cityName,
+        availableCities: [cityName],
+        productGroupId: productGroupId,
+        description: description || '',
+        fullDescription: fullDescription || description || '',
+        price: Number(price) || 0,
+        originalPrice: originalPrice ? Number(originalPrice) : undefined,
+        image,
+        images: Array.isArray(images) ? images : [],
+        category: categoryDoc._id,
+        subcategory: validSubcatId,
+        subSubcategory: subSubcategory || null,
+        sku: sku || '',
+        stock: stock !== undefined ? Number(stock) : 100,
+        availability: availability !== undefined ? Boolean(availability) : true,
+        showUnitPrice: Boolean(showUnitPrice),
+        included: Array.isArray(included) ? included : (included ? [included] : []),
+        notIncluded: Array.isArray(notIncluded) ? notIncluded : (notIncluded ? [notIncluded] : []),
+        cancellationPolicy: cancellationPolicy || '',
+        rating: rating !== undefined ? Number(rating) : 4.8,
+        reviewCount: reviewCount !== undefined ? Number(reviewCount) : 50,
+        badge: badge || 'Verified Quality Product',
+        faqs: Array.isArray(faqs) ? faqs : [],
+        theme: theme || '',
+        gradientBg: gradientBg || '',
+        isSpecialCard: Boolean(isSpecialCard),
+        serviceablePincodes: Array.isArray(serviceablePincodes) ? serviceablePincodes : []
+      });
 
-    const saved = await newProduct.save();
-    const populated = await Product.findById(saved._id)
+      const saved = await prodDoc.save();
+      createdDocs.push(saved);
+    }
+
+    const populated = await Product.findById(createdDocs[0]._id)
       .populate('category', 'name slug image')
       .populate('subcategory', 'name slug image parentCategory');
 
-    res.status(201).json(populated);
+    return res.status(201).json(populated);
   } catch (error) {
     res.status(400).json({ message: error.message });
   }
@@ -548,12 +562,23 @@ router.post('/', protect, superAdminOnly, async (req, res) => {
 // -------------------------------------------------------------
 // UPDATE product
 // -------------------------------------------------------------
-router.put('/:id', protect, superAdminOnly, async (req, res) => {
+router.put('/:id', protect, adminOrSuperAdmin, async (req, res) => {
   try {
     const product = await Product.findById(req.params.id);
     if (!product) return res.status(404).json({ message: 'Product not found' });
 
     const updateData = { ...req.body };
+
+    // Keep city & availableCities aligned for single-city product document
+    if (updateData.city && String(updateData.city).trim()) {
+      const cleanCity = String(updateData.city).trim();
+      updateData.city = cleanCity;
+      updateData.availableCities = [cleanCity];
+    } else if (Array.isArray(updateData.availableCities) && updateData.availableCities.length === 1 && updateData.availableCities[0] !== 'All') {
+      const cleanCity = String(updateData.availableCities[0]).trim();
+      updateData.city = cleanCity;
+      updateData.availableCities = [cleanCity];
+    }
 
     // Validate category/subcategory relationship
     const targetCategory = updateData.category || product.category;
